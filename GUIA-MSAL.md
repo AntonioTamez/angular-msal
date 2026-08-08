@@ -401,6 +401,182 @@ No pones ningún header: el interceptor mira la URL, la encuentra en el `protect
 
 ---
 
+# FASE E — Roles del usuario en el token
+
+Objetivo: que al iniciar sesión llegue un claim `roles` con los roles asignados a tu usuario, y usarlos en Angular.
+
+## Concepto: tres cosas distintas que la gente confunde
+
+| Mecanismo | Claim | Alcance | Cuándo usarlo |
+|---|---|---|---|
+| **App roles** ← *lo que vamos a hacer* | `roles` | Definidos **dentro de tu app**. Se van con ella | Autorización de *tu* aplicación: `Admin`, `Lector`, `Aprobador` |
+| **Grupos de seguridad** | `groups` | Del tenant, no de la app. Te llegan **GUIDs**, no nombres | Cuando la organización ya tiene grupos y quieres reutilizarlos |
+| **Roles de directorio** (Global Admin, etc.) | — | Administrar **Azure/Entra**, no tu app | Nunca para autorizar tu app |
+
+App roles gana casi siempre: si usas `groups`, tu app se rompe al desplegarla en otro tenant porque los GUIDs de grupo son distintos. Un app role llamado `Admin` vale `Admin` en cualquier tenant.
+
+## Paso E1 — Definir los roles
+
+1. Ve a <https://entra.microsoft.com> (el portal de Entra; también llegas desde portal.azure.com).
+2. **Entra ID** → **App registrations** → tu app `angular-msal-demo`.
+3. Menú izquierdo → **App roles** → **Create app role**.
+
+Crea el primero:
+
+| Campo | Valor |
+|---|---|
+| **Display name** | `Administrador` |
+| **Allowed member types** | **Users/Groups** |
+| **Value** | `Admin` |
+| **Description** | `Puede administrar todo` |
+| **Do you want to enable this app role?** | ✅ marcado |
+
+**Apply**. Repite para un segundo rol: Display name `Lector`, Value `Reader`.
+
+> ⚠️ **`Value` es lo único que llega al token.** El *Display name* es solo cosmético para el portal.
+> - No puede tener espacios.
+> - Es **sensible a mayúsculas**: si pones `Admin`, en tu código compara contra `'Admin'`, no `'admin'`.
+> - **Allowed member types** debe ser *Users/Groups*. Si eliges *Applications*, el rol se convierte en un permiso de aplicación (para daemons sin usuario) y **nunca** aparecerá en el token de un usuario que inicia sesión.
+
+## Paso E2 — Asignar el rol a tu usuario
+
+👉 **Esto NO se hace en App registrations.** Es el tropiezo clásico.
+
+Las dos caras de la misma app:
+
+- **App registration** = la *definición* de la app (el plano). Aquí **defines** los roles.
+- **Enterprise application** = la *instancia* de esa app en tu tenant (el service principal). Aquí **asignas** los roles a personas.
+
+Pasos:
+
+1. **Entra ID** → **Enterprise apps** → **All applications**.
+2. Busca `angular-msal-demo` y ábrela. *(Si no aparece, quita el filtro "Application type: Enterprise Applications" — las apps que registras tú a veces salen bajo otro filtro.)*
+3. Menú izquierdo → **Users and groups** → **+ Add user/group**.
+4. En **Users and groups** → *None Selected* → busca tu cuenta (`antonio.tamez@hotmail.com`) → **Select**.
+5. En **Select a role** → elige `Administrador` → **Select**.
+6. **Assign**.
+
+Debe quedar tu usuario listado con el rol `Administrador`.
+
+> **Sobre licencias:** asignar a **usuarios individuales** es gratis, funciona en cualquier tenant. Asignar a **grupos** requiere **Microsoft Entra ID P1 o P2** (de pago). Como estás aprendiendo, asigna usuario por usuario.
+
+> **Sobre tu cuenta concretamente:** tu `antonio.tamez@hotmail.com` es una cuenta Microsoft personal que vive como invitado en tu tenant. Los app roles **sí** se pueden asignar a invitados. Si no la encuentras en el buscador por el correo, prueba escribiendo tu nombre para mostrar (`antonio tamez salinas`).
+
+## Paso E3 — (Opcional) Exigir asignación para entrar
+
+Si quieres que **solo** los usuarios asignados puedan siquiera iniciar sesión:
+
+**Enterprise apps** → tu app → **Properties** → **Assignment required?** = **Yes** → **Save**.
+
+Diferencia importante:
+
+- **No** (por defecto): cualquiera del tenant entra; quien no tiene rol simplemente no recibe claim `roles`.
+- **Sí**: quien no está asignado recibe `AADSTS50105` y **no entra**.
+
+## Paso E4 — ⚠️ Renovar el token (si no, no verás nada)
+
+**Los roles se graban dentro del token en el momento en que se emite.** Tu token actual se emitió *antes* de crear los roles, así que no los tiene — y MSAL lo tiene cacheado en `localStorage`.
+
+Haz esto para forzar un token nuevo:
+
+1. Clic en **Cerrar sesión** en tu app.
+2. DevTools (F12) → **Application** → **Local Storage** → `http://localhost:4200` → clic derecho → **Clear**.
+3. Recarga e inicia sesión otra vez.
+
+Si no haces esto vas a jurar que la configuración de Azure está mal cuando en realidad está bien. Es, de lejos, la confusión #1 con roles.
+
+Verifica en <https://jwt.ms>: tu nuevo ID token debe traer ahora
+
+```json
+"roles": ["Admin"]
+```
+
+*(Nota: es siempre un **array de strings**, incluso con un solo rol.)*
+
+## Paso E5 — Leerlos en Angular
+
+En `src/app/app.ts`, agrega junto a `displayName`:
+
+```ts
+/** Los app roles asignados. Ojo: si no hay ninguno, el claim NO existe. */
+protected readonly roles = computed<readonly string[]>(() => {
+  const claims = this.account()?.idTokenClaims as { roles?: string[] } | undefined;
+  return claims?.roles ?? [];
+});
+
+protected readonly isAdmin = computed(() => this.roles().includes('Admin'));
+```
+
+Y en `src/app/app.html`, dentro del bloque `@if (displayName(); as name)`:
+
+```html
+<p>Hola, <strong>{{ name }}</strong> 👋</p>
+
+@if (roles().length) {
+  <p>Tus roles: {{ roles().join(', ') }}</p>
+} @else {
+  <p>No tienes ningún rol asignado.</p>
+}
+
+@if (isAdmin()) {
+  <button type="button">Panel de administración</button>
+}
+```
+
+> **Detalle importante:** cuando el usuario **no tiene ningún rol**, Entra **omite el claim por completo** — no manda `"roles": []`. Por eso el `?? []` no es opcional, es lo que evita que te reviente con `undefined`.
+
+## Paso E6 — Proteger una ruta por rol
+
+Crea `src/app/auth/role.guard.ts`:
+
+```ts
+import { inject } from '@angular/core';
+import { Router, type CanActivateFn } from '@angular/router';
+import { MsalService } from '@azure/msal-angular';
+
+/** Uso: canActivate: [MsalGuard, roleGuard('Admin')] */
+export function roleGuard(...permitidos: readonly string[]): CanActivateFn {
+  return () => {
+    const msal = inject(MsalService);
+    const router = inject(Router);
+
+    const claims = msal.instance.getActiveAccount()?.idTokenClaims as
+      | { roles?: string[] }
+      | undefined;
+    const roles = claims?.roles ?? [];
+
+    return permitidos.some((r) => roles.includes(r)) || router.createUrlTree(['/sin-permiso']);
+  };
+}
+```
+
+Y en `src/app/app.routes.ts`:
+
+```ts
+{
+  path: 'admin',
+  canActivate: [MsalGuard, roleGuard('Admin')],
+  loadComponent: () => import('./admin/admin').then((m) => m.Admin),
+},
+```
+
+El orden importa: `MsalGuard` primero garantiza que haya sesión (y la inicia si no la hay); `roleGuard` después revisa el rol.
+
+## 🔒 Lo más importante de toda esta fase
+
+**La comprobación de roles en Angular es solo para la interfaz, nunca es seguridad.**
+
+Tu código corre en la máquina del usuario. Cualquiera puede abrir DevTools, cambiar `isAdmin` a `true` y ver tu "Panel de administración". No pasa nada — mientras el backend haga su trabajo.
+
+El reparto correcto:
+
+- **Angular** usa los roles para *no mostrar botones inútiles*. Es UX.
+- **Tu API** valida la **firma** del access token contra las llaves públicas de Microsoft (JWKS), y luego revisa el claim `roles`. **Eso** es la seguridad.
+
+Si tu backend confía en un `?rol=admin` del query string o en un header que manda el cliente, no tienes autorización: tienes decoración.
+
+---
+
 # Errores comunes y cómo leerlos
 
 | Síntoma / error | Causa | Solución |
@@ -414,6 +590,12 @@ No pones ningún header: el interceptor mira la URL, la encuentra en el `protect
 | `AADSTS65001: user or administrator has not consented` | Falta consentimiento para el scope | Portal → API permissions → *Grant admin consent* |
 | El interceptor no agrega el token | Falta `withInterceptorsFromDi()`, o la URL no hace match estricto | Fase D, notas |
 | El popup se cierra solo / se bloquea | Bloqueador de popups | Usa `loginRedirect` (lo que hace esta guía) en vez de `loginPopup` |
+| **No aparece el claim `roles`** aunque asignaste el rol | El token está cacheado y se emitió antes de la asignación | Logout + borrar `localStorage` + login. **Paso E4** |
+| No aparece `roles` y el cache ya está limpio | Asignaste en *App registrations* en vez de *Enterprise apps* | Paso E2 |
+| No aparece `roles`, asignaste a un **grupo** | La asignación por grupo requiere Entra ID P1/P2 | Asigna al usuario directamente |
+| No aparece `roles`, el rol existe y está asignado | El app role tiene *Allowed member types* = **Applications** | Cámbialo a **Users/Groups** (Paso E1) |
+| `AADSTS50105: user is not assigned to a role for the application` | Activaste *Assignment required = Yes* y ese usuario no está asignado | Asígnalo, o pon la propiedad en *No* |
+| `roles` llega pero tu `if` nunca entra | Diferencia de mayúsculas entre el campo `Value` y tu código | El claim usa el `Value` exacto: `Admin` ≠ `admin` |
 
 **Para depurar cualquier cosa:** pon `logLevel: LogLevel.Verbose` en `app.config.ts` y mira la consola. MSAL loguea cada paso del flujo.
 

@@ -1,19 +1,29 @@
-import { ApplicationConfig, provideBrowserGlobalErrorListeners } from '@angular/core';
+import {
+  ApplicationConfig,
+  inject,
+  provideAppInitializer,
+  provideBrowserGlobalErrorListeners,
+} from '@angular/core';
 import { provideRouter } from '@angular/router';
 
-import { 
-  MSAL_INSTANCE, 
-  MsalBroadcastService, 
-  MsalService 
+import {
+  MSAL_GUARD_CONFIG,
+  MSAL_INSTANCE,
+  MsalBroadcastService,
+  MsalGuard,
+  MsalService,
+  type MsalGuardConfiguration
 } from '@azure/msal-angular';
-import { 
-  BrowserCacheLocation, 
-  LogLevel, 
+import {
+  BrowserCacheLocation,
+  InteractionType,
+  LogLevel,
   PublicClientApplication,
-  IPublicClientApplication 
+  IPublicClientApplication
 } from '@azure/msal-browser';
 
 import { routes } from './app.routes';
+import { AuthService } from './auth/auth.service';
 import { msalEnv } from './auth/msal.env';
 
 export function msalInstanceFactory(): IPublicClientApplication {
@@ -40,12 +50,27 @@ export function msalInstanceFactory(): IPublicClientApplication {
   });
 }
 
+/** Qué hace `MsalGuard` cuando entras a una ruta protegida sin sesión. */
+export function msalGuardConfigFactory(): MsalGuardConfiguration {
+  return {
+    interactionType: InteractionType.Redirect,
+    authRequest: { scopes: ['user.read'] },
+  };
+}
+
 export const appConfig: ApplicationConfig = {
   providers: [
     provideBrowserGlobalErrorListeners(),
     { provide: MSAL_INSTANCE, useFactory: msalInstanceFactory },
+    { provide: MSAL_GUARD_CONFIG, useFactory: msalGuardConfigFactory },
     provideRouter(routes),
     MsalService,
     MsalBroadcastService,
+    MsalGuard,
+    // Instancia `AuthService` antes de la primera navegación: así procesa el
+    // redirect y fija la cuenta activa ANTES de que corran los guards de rol.
+    provideAppInitializer(() => {
+      inject(AuthService);
+    }),
   ],
 };

@@ -577,6 +577,334 @@ Si tu backend confía en un `?rol=admin` del query string o en un header que man
 
 ---
 
+# FASE F — Usar los roles en la interfaz
+
+Ya tienes el claim `roles`. Ahora, qué hacer con él. Todo lo de esta fase está implementado en el repo.
+
+## Concepto clave: no preguntes por rol, pregunta por permiso
+
+Es tentador escribir `@if (isAdmin())` por toda la app. No lo hagas. El día que aparezca un rol `Supervisor` que también puede borrar usuarios, tienes que buscar y editar cien plantillas.
+
+En vez de eso, mete una capa intermedia:
+
+```
+roles del token  →  mapa rol→permisos  →  la UI pregunta por permiso
+   'Admin'            Admin: [...]          can('usuarios.eliminar')
+```
+
+Cuando cambian las reglas, tocas **un archivo**. `src/app/auth/roles.ts`:
+
+```ts
+export const APP_ROLES = ['Admin', 'Reader'] as const;
+export type AppRole = (typeof APP_ROLES)[number];
+
+export const APP_PERMISSIONS = [
+  'usuarios.ver', 'usuarios.editar', 'usuarios.eliminar',
+  'reportes.ver', 'reportes.exportar', 'config.editar',
+] as const;
+export type AppPermission = (typeof APP_PERMISSIONS)[number];
+
+export const PERMISSIONS_BY_ROLE: Readonly<Record<AppRole, readonly AppPermission[]>> = {
+  Admin:  ['usuarios.ver', 'usuarios.editar', 'usuarios.eliminar',
+           'reportes.ver', 'reportes.exportar', 'config.editar'],
+  Reader: ['usuarios.ver', 'reportes.ver'],
+};
+```
+
+Al ser `as const`, TypeScript te autocompleta los permisos y te marca en rojo un `'usuarios.borrar'` mal escrito. Un string suelto no te avisa de nada.
+
+## Paso F1 — Centralizar todo en un `AuthService`
+
+En la Fase B toda la lógica de MSAL vivía dentro de `App`. Eso deja de servir en cuanto un guard o una directiva necesitan lo mismo. Se mueve a `src/app/auth/auth.service.ts`:
+
+```ts
+@Service()
+export class AuthService {
+  private readonly msal = inject(MsalService);
+  private readonly broadcast = inject(MsalBroadcastService);
+  private readonly _account = signal<AccountInfo | null>(null);
+
+  readonly account = this._account.asReadonly();
+  readonly isLoggedIn = computed(() => this._account() !== null);
+  readonly displayName = computed(() => this._account()?.name ?? this._account()?.username ?? null);
+
+  readonly roles = computed<readonly string[]>(() => {
+    const claims = this._account()?.idTokenClaims as { roles?: string[] } | undefined;
+    return claims?.roles ?? [];
+  });
+
+  readonly permissions = computed(() => permissionsOf(this.roles()));
+
+  hasRole(role: AppRole | string) { return this.roles().includes(role); }
+  hasAnyRole(roles: AppRole | readonly string[]) { /* … */ }
+  can(permission: AppPermission | readonly AppPermission[]) { /* … */ }
+  // …login(), logout(), y la sincronización de la cuenta activa
+}
+```
+
+> `@Service()` es la forma corta de `@Injectable({ providedIn: 'root' })` en Angular v22+. Mismo comportamiento: singleton, tree-shakeable.
+
+Como `roles` es un `computed` sobre un `signal`, **toda la UI reacciona sola**: al iniciar o cerrar sesión los menús, botones y campos se recalculan sin una sola suscripción manual.
+
+### El detalle que te va a morder: guards vs. signals
+
+El signal `account` se llena cuando `inProgress$` emite `None`. Un guard de ruta puede correr **antes** de eso y ver `roles() === []` en un usuario que sí es Admin.
+
+Dos defensas, y conviene poner las dos:
+
+1. Métodos `rolesNow()` / `hasAnyRoleNow()` / `canNow()` que leen **directo de la instancia de MSAL**, sin pasar por el signal. Son los que usan los guards.
+2. Instanciar el servicio **antes** de la primera navegación, en `app.config.ts`:
+
+```ts
+provideAppInitializer(() => { inject(AuthService); }),
+```
+
+Sin esto, la primera carga en `/admin` puede rebotarte a `/sin-permiso` y a la segunda funcionar. Un bug intermitente, de los peores de diagnosticar.
+
+## Paso F2 — Mostrar y ocultar
+
+### Opción rápida: `@if`
+
+Para un caso suelto, con el servicio inyectado basta:
+
+```html
+@if (auth.can('usuarios.eliminar')) {
+  <button type="button">Eliminar</button>
+}
+```
+
+### Opción reutilizable: directivas estructurales
+
+`src/app/auth/has-permission.directive.ts` (y su gemela `has-role.directive.ts`):
+
+```ts
+@Directive({ selector: '[appHasPermission]' })
+export class HasPermission {
+  private readonly tpl = inject<TemplateRef<unknown>>(TemplateRef);
+  private readonly vcr = inject(ViewContainerRef);
+  private readonly auth = inject(AuthService);
+
+  readonly appHasPermission = input.required<AppPermission | readonly AppPermission[]>();
+  readonly appHasPermissionElse = input<TemplateRef<unknown> | null>(null);
+
+  private readonly allowed = computed(() => this.auth.can(toArray(this.appHasPermission())));
+
+  constructor() {
+    effect(() => {
+      const show = this.allowed();
+      const fallback = this.appHasPermissionElse();
+      this.vcr.clear();
+      if (show) this.vcr.createEmbeddedView(this.tpl);
+      else if (fallback) this.vcr.createEmbeddedView(fallback);
+    });
+  }
+}
+```
+
+Uso:
+
+```html
+<button *appHasPermission="'usuarios.eliminar'">Eliminar</button>
+
+<p *appHasRole="'Admin'; else sinAcceso">Zona privada</p>
+<ng-template #sinAcceso><p>No tienes permiso.</p></ng-template>
+
+<section *appHasRole="['Admin', 'Reader']">Visible para cualquiera de los dos</section>
+```
+
+> **Por qué `effect` y no `ngOnInit`:** la condición es un signal. El `effect` re-renderiza el bloque solo si el usuario cambia de cuenta o cierra sesión, sin `OnDestroy` ni `unsubscribe`.
+>
+> **La micro-sintaxis del `; else`:** Angular traduce `*appHasPermission="X; else Y"` a los inputs `appHasPermission` y `appHasPermission**Else**`. El nombre del segundo input **debe** ser el del primero + `Else`, o no enlaza.
+
+## Paso F3 — Habilitar y deshabilitar
+
+Ocultar no siempre es lo correcto. Un botón que aparece y desaparece según quién entra hace que la interfaz "salte" y que nadie sepa que la función existe.
+
+| Situación | Qué hacer |
+|---|---|
+| La acción **no existe** para ese usuario | Ocultar (`*appHasPermission`) |
+| La acción existe pero él **no puede** ejecutarla | Deshabilitar, con tooltip que explique por qué |
+| Datos sensibles (columna de sueldos) | Ocultar — y que el backend tampoco los mande |
+
+`src/app/auth/enabled-for.directive.ts`:
+
+```ts
+@Directive({
+  selector: '[appEnabledFor], [appEnabledForRole]',
+  host: {
+    '[attr.disabled]': 'blocked() ? "" : null',
+    '[attr.aria-disabled]': 'blocked()',
+    '[attr.title]': 'blocked() ? appEnabledForTitle() : null',
+    '[class.opacity-50]': 'blocked()',
+    '[class.cursor-not-allowed]': 'blocked()',
+  },
+})
+export class EnabledFor {
+  private readonly auth = inject(AuthService);
+  readonly appEnabledFor = input<AppPermission | readonly AppPermission[]>([]);
+  readonly appEnabledForRole = input<AppRole | readonly AppRole[]>([]);
+  readonly appEnabledForTitle = input('No tienes permiso para esta acción');
+
+  protected readonly blocked = computed(
+    () => !this.auth.can(toArray(this.appEnabledFor())) ||
+          !this.auth.hasAnyRole(toArray(this.appEnabledForRole())),
+  );
+}
+```
+
+```html
+<button [appEnabledFor]="'config.editar'" type="button">Guardar</button>
+
+<input [appEnabledForRole]="'Admin'"
+       [appEnabledForTitle]="'Solo administradores'" />
+```
+
+Notas de implementación:
+
+- Se usa `[attr.disabled]` y no `[disabled]`: la propiedad solo existe en controles de formulario, así que un binding de propiedad reventaría sobre un `<div>`. El atributo es seguro en cualquier elemento.
+- `aria-disabled` es lo que anuncia el lector de pantalla. Sin él, deshabilitar es solo un cambio visual.
+- El `host` object en vez de `@HostBinding`: es lo que pide Angular v22.
+- Funciona sobre controles nativos (`button`, `input`, `select`, `textarea`, `fieldset`), que son los que respetan `disabled`. Sobre un `<div>` con `(click)` tendrías que bloquear el evento tú.
+
+## Paso F4 — Menú de navegación que se filtra solo
+
+Un menú con enlaces que llevan a "Sin permiso" es una mala interfaz. Mejor: cuelga los metadatos de la propia ruta y deriva el menú de ahí, así ruta y enlace no se desincronizan nunca.
+
+`app.routes.ts`:
+
+```ts
+export interface NavData {
+  readonly label?: string;
+  readonly roles?: readonly AppRole[];
+  readonly permissions?: readonly AppPermission[];
+}
+
+export const routes: Routes = [
+  // `redirectTo` acepta una función con acceso al inyector: landing según rol.
+  { path: '', pathMatch: 'full', redirectTo: () => inject(AuthService).landingRouteNow() },
+  {
+    path: 'inicio',
+    canActivate: [MsalGuard],
+    data: { label: 'Inicio' } satisfies NavData,
+    loadComponent: () => import('./pages/inicio/inicio').then((m) => m.Inicio),
+  },
+  {
+    path: 'reportes',
+    canActivate: [MsalGuard, permissionGuard('reportes.ver')],
+    data: { label: 'Reportes', permissions: ['reportes.ver'] } satisfies NavData,
+    loadComponent: () => import('./pages/reportes/reportes').then((m) => m.Reportes),
+  },
+  {
+    path: 'admin',
+    canActivate: [MsalGuard, roleGuard('Admin')],
+    data: { label: 'Administración', roles: ['Admin'] } satisfies NavData,
+    loadComponent: () => import('./pages/admin/admin').then((m) => m.Admin),
+  },
+  { path: 'sin-permiso', loadComponent: () => import('./pages/sin-permiso/sin-permiso').then((m) => m.SinPermiso) },
+  { path: '**', redirectTo: 'inicio' },
+];
+```
+
+`app.ts`:
+
+```ts
+protected readonly menu = computed(() =>
+  this.router.config
+    .filter((route) => {
+      const data = route.data as NavData | undefined;
+      if (!data?.label || route.path === undefined) return false;
+      return this.auth.hasAnyRole(data.roles ?? []) && this.auth.can(data.permissions ?? []);
+    })
+    .map((route) => ({ path: route.path!, label: (route.data as NavData).label! })),
+);
+```
+
+```html
+<nav>
+  @for (item of menu(); track item.path) {
+    <a [routerLink]="'/' + item.path" routerLinkActive="font-semibold">{{ item.label }}</a>
+  }
+</nav>
+```
+
+> `satisfies NavData` en vez de `: NavData`: valida la forma sin ensanchar el tipo de `data`, que el router espera como `Data`.
+
+## Paso F5 — Guards: `canActivate` vs. `canMatch`
+
+`src/app/auth/role.guard.ts` trae tres:
+
+```ts
+export function roleGuard(...permitidos: readonly AppRole[]): CanActivateFn {
+  return () => {
+    const auth = inject(AuthService);
+    const router = inject(Router);
+    return auth.hasAnyRoleNow(permitidos) || router.createUrlTree(['/sin-permiso']);
+  };
+}
+
+export function permissionGuard(...requeridos: readonly AppPermission[]): CanActivateFn { /* igual con canNow */ }
+
+export function roleMatch(...permitidos: readonly AppRole[]): CanMatchFn {
+  return () => inject(AuthService).hasAnyRoleNow(permitidos);
+}
+```
+
+La diferencia importa:
+
+| | `canActivate` | `canMatch` |
+|---|---|---|
+| Qué hace al fallar | Bloquea y redirige | La ruta **no existe**; el router sigue buscando |
+| El `loadComponent` prohibido | Ya se descargó | **No se descarga** |
+| Sirve para | Negar acceso | Servir contenido distinto en la misma URL |
+
+Con `canMatch` puedes tener dos componentes en la misma ruta:
+
+```ts
+{ path: 'inicio', canMatch: [roleMatch('Admin')], loadComponent: () => …InicioAdmin },
+{ path: 'inicio',                                 loadComponent: () => …InicioBasico },
+```
+
+El orden manda: el router se queda con el primero que hace match.
+
+> Bonus de `canMatch`: el JS del panel de administración ni siquiera viaja al navegador de un usuario `Reader`. No es seguridad (el backend sigue siendo el que manda), pero sí evita regalar tu código a quien no le toca.
+
+## Paso F6 — Configurar `MsalGuard`
+
+`MsalGuard` necesita su propio token de configuración, o falla al inyectarlo. En `app.config.ts`:
+
+```ts
+export function msalGuardConfigFactory(): MsalGuardConfiguration {
+  return { interactionType: InteractionType.Redirect, authRequest: { scopes: ['user.read'] } };
+}
+
+// providers:
+{ provide: MSAL_GUARD_CONFIG, useFactory: msalGuardConfigFactory },
+MsalGuard,
+```
+
+## Otras cosas que puedes hacer con el rol
+
+Más allá de mostrar/ocultar/deshabilitar:
+
+| Idea | Cómo |
+|---|---|
+| **Landing distinta por rol** | Ya implementado: `redirectTo: () => inject(AuthService).landingRouteNow()` en la ruta `''` |
+| **Columnas de tabla condicionales** | `@if (auth.can('usuarios.editar')) { <th>Correo</th> }` en `thead` y `tbody` |
+| **Campos de formulario** | `[appEnabledFor]` sobre el control, y en Signal Forms una validación `disabled()` que dependa del permiso |
+| **No pedir datos que no vas a mostrar** | `if (auth.can('reportes.ver')) this.http.get(...)`. Ahorra llamadas que el backend va a rechazar con 403 |
+| **Menú contextual / acciones masivas** | Filtra el array de acciones por permiso antes de renderizarlo |
+| **Rutas hijas completas** | `canActivateChild: [roleGuard('Admin')]` en la ruta padre protege todo el subárbol de una |
+| **Prefetch selectivo** | `canMatch` evita descargar chunks que ese usuario nunca abrirá |
+| **Modo solo-lectura global** | Un `computed` `esSoloLectura` que apague todos los formularios de golpe |
+| **Diagnóstico** | Muestra `roles()` en un pie de página en dev: te ahorra media hora cada vez que "no funciona" |
+| **Rol simulado en dev** | Un signal que sobrescriba `roles()` cuando `!isDevMode()` sea falso, para probar la UI de cada rol sin cambiar de cuenta en Azure |
+
+## Recordatorio (otra vez, porque importa)
+
+Todo lo de esta fase es **experiencia de usuario**, no seguridad. Un `disabled` se quita desde DevTools en dos segundos y una ruta se navega a mano. La autorización real es el backend validando la firma del access token y su claim `roles` en cada petición.
+
+---
+
 # Errores comunes y cómo leerlos
 
 | Síntoma / error | Causa | Solución |
@@ -596,6 +924,10 @@ Si tu backend confía en un `?rol=admin` del query string o en un header que man
 | No aparece `roles`, el rol existe y está asignado | El app role tiene *Allowed member types* = **Applications** | Cámbialo a **Users/Groups** (Paso E1) |
 | `AADSTS50105: user is not assigned to a role for the application` | Activaste *Assignment required = Yes* y ese usuario no está asignado | Asígnalo, o pon la propiedad en *No* |
 | `roles` llega pero tu `if` nunca entra | Diferencia de mayúsculas entre el campo `Value` y tu código | El claim usa el `Value` exacto: `Admin` ≠ `admin` |
+| El guard de rol rebota en la **primera** carga y funciona al recargar | El guard corrió antes de que el signal `account` estuviera poblado | Usa `hasAnyRoleNow()` y `provideAppInitializer(() => { inject(AuthService); })`. Paso F1 |
+| `NullInjectorError: No provider for MSAL_GUARD_CONFIG` | Falta registrar la config de `MsalGuard` | Paso F6 |
+| La directiva `*appHasRole="'X'; else Y"` ignora el `else` | El input no se llama `appHasRoleElse` | La micro-sintaxis exige *nombre del input* + `Else`. Paso F2 |
+| El menú no se actualiza al iniciar sesión | Construiste el menú como array plano en vez de `computed` sobre `auth.roles()` | Paso F4 |
 
 **Para depurar cualquier cosa:** pon `logLevel: LogLevel.Verbose` en `app.config.ts` y mira la consola. MSAL loguea cada paso del flujo.
 
